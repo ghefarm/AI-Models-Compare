@@ -23,6 +23,9 @@ Command line usage:
 
 import argparse
 import json
+import re
+import sys
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 VAT_RATE = 0.19
 
@@ -34,6 +37,29 @@ DISCOUNT_CODES = {
 }
 
 
+def _to_decimal(value, name="amount"):
+    """Convert a number or numeric string to an exact, finite Decimal."""
+    try:
+        # Via str(), so that 1.005 stays 1.005 and not 1.00499999999999989...
+        number = Decimal(str(value))
+    except InvalidOperation:
+        number = None
+    if number is None or not number.is_finite():
+        raise ValueError(f"Invalid {name}: {value!r}")
+    return number
+
+
+def _round_cents(value):
+    """Round a Decimal commercially (half up) to two decimal places."""
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _discount_percent(discount_code):
+    """Return the percentage of a code, 0 if it is missing, unknown or expired."""
+    code = str(discount_code or "").strip().upper()
+    return _to_decimal(DISCOUNT_CODES.get(code) or 0, "discount percentage")
+
+
 def load_invoice(json_text):
     """Load an invoice from a JSON string."""
     return json.loads(json_text)
@@ -41,21 +67,24 @@ def load_invoice(json_text):
 
 def calculate_line_total(item):
     """Calculate the amount of a line item (quantity x unit price)."""
-    return round(item["quantity"] * item["unit_price"], 2)
+    quantity = _to_decimal(item["quantity"], "quantity")
+    unit_price = _to_decimal(item["unit_price"], "unit price")
+    return float(_round_cents(quantity * unit_price))
 
 
 def calculate_discount(subtotal, discount_code=None):
-    """Calculate the discount amount for a discount code."""
-    if not discount_code:
-        return 0.0
-    percent = DISCOUNT_CODES.get(discount_code.strip().upper())
-    return round(subtotal * percent / 100, 2)
+    """Calculate the discount amount for a discount code.
+
+    Unknown and expired codes give no discount.
+    """
+    percent = _discount_percent(discount_code)
+    return float(_round_cents(_to_decimal(subtotal, "subtotal") * percent / 100))
 
 
 def process_invoice(invoice):
     """Process an invoice (dict) and return all amounts."""
     items = []
-    for item in invoice.get("items", []):
+    for item in invoice.get("items") or []:
         items.append(
             {
                 "description": item.get("description", ""),
@@ -65,24 +94,27 @@ def process_invoice(invoice):
             }
         )
 
-    subtotal = sum(pos["line_total"] for pos in items)
-    discount = calculate_discount(subtotal, invoice.get("discount_code"))
-    net = round(subtotal - discount, 2)
-    vat = round(net * VAT_RATE, 2)
-    total = round(net + vat, 2)
+    discount_code = invoice.get("discount_code")
+    subtotal = sum((_to_decimal(pos["line_total"]) for pos in items), Decimal(0))
+    discount = calculate_discount(subtotal, discount_code)
+    net = subtotal - _to_decimal(discount)
+    vat = _round_cents(net * _to_decimal(VAT_RATE, "VAT rate"))
+    total = net + vat
 
     return {
         "invoice_id": invoice.get("invoice_id", ""),
         "customer": invoice.get("customer", ""),
         "date": invoice.get("date", ""),
         "items": items,
-        "subtotal": round(subtotal, 2),
-        "discount_code": invoice.get("discount_code"),
+        "subtotal": float(subtotal),
+        "discount_code": discount_code,
         "discount": discount,
-        "discount_percent": round(discount / subtotal * 100, 2),
-        "net": net,
-        "vat": vat,
-        "total": total,
+        # The agreed rate; deriving it from the rounded discount would give
+        # 9.99 instead of 10 for a subtotal of 33.33.
+        "discount_percent": float(_discount_percent(discount_code)) if subtotal else 0.0,
+        "net": float(net),
+        "vat": float(vat),
+        "total": float(total),
     }
 
 
@@ -113,15 +145,25 @@ def export_legacy_format(data):
         INV;<invoice no>;<customer>;<date>
         POS;<description>;<quantity>;<unit price>;<amount>
         SUM;<subtotal>;<discount>;<net>;<VAT>;<gross>
+
+    The format has no escaping, so semicolons in text fields become commas and
+    line breaks become spaces.
     """
 
     def money(value):
-        return f"{value:.2f}".replace(".", ",")
+        return f"{_round_cents(_to_decimal(value)):.2f}".replace(".", ",")
 
-    lines = [f"INV;{data['invoice_id']};{data['customer']};{data['date']}"]
+    def text(value):
+        if value is None:
+            return ""
+        return re.sub(r"[\r\n]+", " ", str(value)).replace(";", ",")
+
+    lines = [
+        f"INV;{text(data['invoice_id'])};{text(data['customer'])};{text(data['date'])}"
+    ]
     for pos in data["items"]:
         lines.append(
-            f"POS;{pos['description']};{pos['quantity']};"
+            f"POS;{text(pos['description'])};{pos['quantity']};"
             f"{money(pos['unit_price'])};{money(pos['line_total'])}"
         )
     lines.append(
@@ -137,9 +179,15 @@ def main(argv=None):
     parser.add_argument("--format", default="json", help="Export format: json or legacy")
     args = parser.parse_args(argv)
 
-    with open(args.path, encoding="utf-8") as fh:
+    # utf-8-sig also accepts files that Windows tools saved with a BOM.
+    with open(args.path, encoding="utf-8-sig") as fh:
         result = process_invoice_json(fh.read())
-    print(export_invoice(result, args.format))
+    output = export_invoice(result, args.format)
+
+    # Redirected output on Windows is often cp1252: escape characters it cannot
+    # represent instead of crashing.
+    encoding = sys.stdout.encoding or "utf-8"
+    print(output.encode(encoding, "backslashreplace").decode(encoding))
 
 
 if __name__ == "__main__":
