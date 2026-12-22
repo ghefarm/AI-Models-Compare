@@ -23,6 +23,7 @@ Command line usage:
 
 import argparse
 import json
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 VAT_RATE = 0.19
 
@@ -33,56 +34,106 @@ DISCOUNT_CODES = {
     "SUMMER25": None,  # campaign ended
 }
 
+CENT = Decimal("0.01")
+HUNDRED = Decimal("100")
+
+
+def _to_decimal(value):
+    """Convert a number or numeric string to Decimal.
+
+    Going through str() keeps the value as written (1.005 stays 1.005) instead
+    of the binary float approximation (1.00499999...).
+    """
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"Not a number: {value!r}") from None
+    if not result.is_finite():
+        raise ValueError(f"Not a finite number: {value!r}")
+    return result
+
+
+def _round_cents(value):
+    """Round to whole cents, half up (commercial rounding, not banker's rounding).
+
+    Adding zero turns a negative zero (-0.00) into a plain 0.00.
+    """
+    return value.quantize(CENT, rounding=ROUND_HALF_UP) + Decimal("0")
+
 
 def load_invoice(json_text):
     """Load an invoice from a JSON string."""
     return json.loads(json_text)
 
 
+def _line_total(item):
+    """Line amount (quantity x unit price) as Decimal, rounded to cents."""
+    return _round_cents(_to_decimal(item["quantity"]) * _to_decimal(item["unit_price"]))
+
+
 def calculate_line_total(item):
     """Calculate the amount of a line item (quantity x unit price)."""
-    return round(item["quantity"] * item["unit_price"], 2)
+    return float(_line_total(item))
+
+
+def _discount(subtotal, discount_code):
+    """Discount for a subtotal (Decimal) as Decimal, rounded to cents."""
+    if discount_code is None or not str(discount_code).strip():
+        return Decimal("0")
+    code = str(discount_code).strip().upper()
+    if code not in DISCOUNT_CODES:
+        raise ValueError(f"Unknown discount code: {discount_code!r}")
+    percent = DISCOUNT_CODES[code]
+    if percent is None:  # campaign ended: the code is known but grants nothing
+        return Decimal("0")
+    return _round_cents(subtotal * Decimal(percent) / HUNDRED)
 
 
 def calculate_discount(subtotal, discount_code=None):
-    """Calculate the discount amount for a discount code."""
-    if not discount_code:
-        return 0.0
-    percent = DISCOUNT_CODES.get(discount_code.strip().upper())
-    return round(subtotal * percent / 100, 2)
+    """Calculate the discount amount for a discount code.
+
+    Returns 0.0 if no code is given or the code has expired. Raises ValueError
+    for a code that does not exist.
+    """
+    return float(_discount(_to_decimal(subtotal), discount_code))
 
 
 def process_invoice(invoice):
     """Process an invoice (dict) and return all amounts."""
     items = []
-    for item in invoice.get("items", []):
+    subtotal = Decimal("0")
+    for item in invoice.get("items") or []:
+        line_total = _line_total(item)
+        subtotal += line_total
         items.append(
             {
-                "description": item.get("description", ""),
+                "description": item.get("description") or "",
                 "quantity": item["quantity"],
                 "unit_price": item["unit_price"],
-                "line_total": calculate_line_total(item),
+                "line_total": float(line_total),
             }
         )
 
-    subtotal = sum(pos["line_total"] for pos in items)
-    discount = calculate_discount(subtotal, invoice.get("discount_code"))
-    net = round(subtotal - discount, 2)
-    vat = round(net * VAT_RATE, 2)
-    total = round(net + vat, 2)
+    discount = _discount(subtotal, invoice.get("discount_code"))
+    net = subtotal - discount
+    vat = _round_cents(net * _to_decimal(VAT_RATE))
+    total = net + vat
+
+    # An empty invoice has no subtotal to relate the discount to.
+    discount_percent = _round_cents(discount / subtotal * HUNDRED) if subtotal else Decimal("0")
 
     return {
-        "invoice_id": invoice.get("invoice_id", ""),
-        "customer": invoice.get("customer", ""),
-        "date": invoice.get("date", ""),
+        "invoice_id": invoice.get("invoice_id") or "",
+        "customer": invoice.get("customer") or "",
+        "date": invoice.get("date") or "",
         "items": items,
-        "subtotal": round(subtotal, 2),
+        "subtotal": float(subtotal),
         "discount_code": invoice.get("discount_code"),
-        "discount": discount,
-        "discount_percent": round(discount / subtotal * 100, 2),
-        "net": net,
-        "vat": vat,
-        "total": total,
+        "discount": float(discount),
+        "discount_percent": float(discount_percent),
+        "net": float(net),
+        "vat": float(vat),
+        "total": float(total),
     }
 
 
@@ -113,15 +164,24 @@ def export_legacy_format(data):
         INV;<invoice no>;<customer>;<date>
         POS;<description>;<quantity>;<unit price>;<amount>
         SUM;<subtotal>;<discount>;<net>;<VAT>;<gross>
+
+    Semicolons and line breaks inside text fields are replaced, because they
+    would otherwise split a record into more fields or lines than it has.
     """
 
     def money(value):
-        return f"{value:.2f}".replace(".", ",")
+        return format(_round_cents(_to_decimal(value)), "f").replace(".", ",")
 
-    lines = [f"INV;{data['invoice_id']};{data['customer']};{data['date']}"]
+    def field(value):
+        text = "" if value is None else str(value)
+        return text.replace(";", ",").replace("\r", " ").replace("\n", " ")
+
+    lines = [
+        f"INV;{field(data['invoice_id'])};{field(data['customer'])};{field(data['date'])}"
+    ]
     for pos in data["items"]:
         lines.append(
-            f"POS;{pos['description']};{pos['quantity']};"
+            f"POS;{field(pos['description'])};{field(pos['quantity'])};"
             f"{money(pos['unit_price'])};{money(pos['line_total'])}"
         )
     lines.append(
@@ -137,7 +197,8 @@ def main(argv=None):
     parser.add_argument("--format", default="json", help="Export format: json or legacy")
     args = parser.parse_args(argv)
 
-    with open(args.path, encoding="utf-8") as fh:
+    # utf-8-sig also accepts files saved with a byte order mark (e.g. by Notepad)
+    with open(args.path, encoding="utf-8-sig") as fh:
         result = process_invoice_json(fh.read())
     print(export_invoice(result, args.format))
 
