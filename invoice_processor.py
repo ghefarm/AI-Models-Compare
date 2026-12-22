@@ -23,6 +23,8 @@ Command line usage:
 
 import argparse
 import json
+from collections.abc import Mapping
+from decimal import ROUND_HALF_UP, Decimal
 
 VAT_RATE = 0.19
 
@@ -33,6 +35,63 @@ DISCOUNT_CODES = {
     "SUMMER25": None,  # campaign ended
 }
 
+_CENT = Decimal("0.01")
+
+
+# --- internal helpers -------------------------------------------------------
+# All money arithmetic is done with Decimal and commercial rounding
+# (ROUND_HALF_UP). Binary floats and round() (round-half-even on the binary
+# value) give wrong cents, e.g. round(1.005, 2) == 1.0 or round(0.475, 2) == 0.47.
+# The public functions still take and return plain floats.
+
+
+def _to_decimal(value, name):
+    """Convert a JSON number to Decimal; reject non-numbers, NaN and infinity."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    result = Decimal(str(value))  # str() avoids binary float noise (0.1 -> 0.1)
+    if not result.is_finite():
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return result
+
+
+def _round_money(value):
+    """Round a Decimal to whole cents, half up."""
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _as_float(value):
+    """Decimal -> float; "+ 0.0" turns a negative zero into 0.0."""
+    return float(value) + 0.0
+
+
+def _text(value):
+    """None becomes an empty string instead of the text "None"."""
+    return "" if value is None else value
+
+
+def _discount_percent(discount_code):
+    """Percentage for a discount code; unknown, ended or empty codes give 0."""
+    if not isinstance(discount_code, str):
+        return Decimal(0)
+    percent = DISCOUNT_CODES.get(discount_code.strip().upper())
+    if percent is None:
+        return Decimal(0)
+    return Decimal(str(percent))
+
+
+def _line_total(item):
+    quantity = _to_decimal(item["quantity"], "quantity")
+    unit_price = _to_decimal(item["unit_price"], "unit_price")
+    return _round_money(quantity * unit_price)
+
+
+def _discount_amount(subtotal, discount_code):
+    return _round_money(subtotal * _discount_percent(discount_code) / 100)
+
+
+# --- public API --------------------------------------------------------------
+
 
 def load_invoice(json_text):
     """Load an invoice from a JSON string."""
@@ -41,48 +100,55 @@ def load_invoice(json_text):
 
 def calculate_line_total(item):
     """Calculate the amount of a line item (quantity x unit price)."""
-    return round(item["quantity"] * item["unit_price"], 2)
+    return _as_float(_line_total(item))
 
 
 def calculate_discount(subtotal, discount_code=None):
-    """Calculate the discount amount for a discount code."""
-    if not discount_code:
-        return 0.0
-    percent = DISCOUNT_CODES.get(discount_code.strip().upper())
-    return round(subtotal * percent / 100, 2)
+    """Calculate the discount amount for a discount code.
+
+    Unknown codes and codes of ended campaigns give no discount (0.0).
+    """
+    return _as_float(_discount_amount(_to_decimal(subtotal, "subtotal"), discount_code))
 
 
 def process_invoice(invoice):
     """Process an invoice (dict) and return all amounts."""
+    if not isinstance(invoice, Mapping):
+        raise ValueError(f"invoice must be an object, got {type(invoice).__name__}")
+
     items = []
-    for item in invoice.get("items", []):
+    line_totals = []
+    for item in invoice.get("items") or []:
+        line_total = _line_total(item)
+        line_totals.append(line_total)
         items.append(
             {
-                "description": item.get("description", ""),
+                "description": _text(item.get("description")),
                 "quantity": item["quantity"],
                 "unit_price": item["unit_price"],
-                "line_total": calculate_line_total(item),
+                "line_total": _as_float(line_total),
             }
         )
 
-    subtotal = sum(pos["line_total"] for pos in items)
-    discount = calculate_discount(subtotal, invoice.get("discount_code"))
-    net = round(subtotal - discount, 2)
-    vat = round(net * VAT_RATE, 2)
-    total = round(net + vat, 2)
+    discount_code = invoice.get("discount_code")
+    subtotal = sum(line_totals, Decimal(0))
+    discount = _discount_amount(subtotal, discount_code)
+    net = _round_money(subtotal - discount)
+    vat = _round_money(net * Decimal(str(VAT_RATE)))
+    total = _round_money(net + vat)
 
     return {
-        "invoice_id": invoice.get("invoice_id", ""),
-        "customer": invoice.get("customer", ""),
-        "date": invoice.get("date", ""),
+        "invoice_id": _text(invoice.get("invoice_id")),
+        "customer": _text(invoice.get("customer")),
+        "date": _text(invoice.get("date")),
         "items": items,
-        "subtotal": round(subtotal, 2),
-        "discount_code": invoice.get("discount_code"),
-        "discount": discount,
-        "discount_percent": round(discount / subtotal * 100, 2),
-        "net": net,
-        "vat": vat,
-        "total": total,
+        "subtotal": _as_float(subtotal),
+        "discount_code": discount_code,
+        "discount": _as_float(discount),
+        "discount_percent": _as_float(_discount_percent(discount_code)),
+        "net": _as_float(net),
+        "vat": _as_float(vat),
+        "total": _as_float(total),
     }
 
 
@@ -116,12 +182,22 @@ def export_legacy_format(data):
     """
 
     def money(value):
-        return f"{value:.2f}".replace(".", ",")
+        text = f"{float(value):.2f}"
+        if text == "-0.00":
+            text = "0.00"
+        return text.replace(".", ",")
 
-    lines = [f"INV;{data['invoice_id']};{data['customer']};{data['date']}"]
+    def field(value):
+        # A ";" or line break inside a text would shift or split the record.
+        text = str(_text(value))
+        return text.replace(";", ",").replace("\r", " ").replace("\n", " ")
+
+    lines = [
+        f"INV;{field(data['invoice_id'])};{field(data['customer'])};{field(data['date'])}"
+    ]
     for pos in data["items"]:
         lines.append(
-            f"POS;{pos['description']};{pos['quantity']};"
+            f"POS;{field(pos['description'])};{pos['quantity']};"
             f"{money(pos['unit_price'])};{money(pos['line_total'])}"
         )
     lines.append(
